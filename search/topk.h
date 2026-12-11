@@ -25,7 +25,8 @@ struct TopKHeap {
     // insert if smaller than current worst (root)
     void push_if_smaller(float dist, int64_t id);
 
-    // extract results in sorted order (ascending distance)
+    // extract results in sorted order (ascending distance), valid for any fill level;
+    // unused slots are padded with id -1 and distance FLT_MAX.
     // out_distances and out_ids must have capacity k
     void dump_sorted(float* out_distances, int64_t* out_ids);
 

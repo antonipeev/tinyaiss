@@ -1,7 +1,10 @@
 #include "distance.h"
 #include "platform.h"
+#include <cstddef>
 
 namespace tinyaiss {
+
+#if defined(TINYFAISS_USE_SCALAR)
 
 // scalar implementation
 static float distance_l2_scalar(const float* a, const float* b, uint32_t dim) {
@@ -12,6 +15,8 @@ static float distance_l2_scalar(const float* a, const float* b, uint32_t dim) {
     }
     return sum;
 }
+
+#endif
 
 #if defined(TINYFAISS_USE_AVX2)
 
@@ -35,8 +40,8 @@ static float distance_l2_avx2(const float* a, const float* b, uint32_t dim) {
 
     // process 8 floats at a time
     for (; i + 8 <= dim; i += 8) {
-        __m256 va = _mm256_load_ps(a + i);   // aligned load
-        __m256 vb = _mm256_load_ps(b + i);
+        __m256 va = _mm256_loadu_ps(a + i);  // unaligned load: caller buffers are not 32-byte aligned
+        __m256 vb = _mm256_loadu_ps(b + i);
         __m256 diff = _mm256_sub_ps(va, vb);
         sum = _mm256_fmadd_ps(diff, diff, sum);  // fma: sum += diff*diff
     }
@@ -97,7 +102,7 @@ void distance_l2_batch(const float* query, const float* vectors,
                        uint32_t n, uint32_t dim, uint32_t dim_stride,
                        float* out_distances) {
     for (uint32_t i = 0; i < n; i++) {
-        out_distances[i] = distance_l2(query, vectors + i * dim_stride, dim);
+        out_distances[i] = distance_l2(query, vectors + static_cast<size_t>(i) * dim_stride, dim);
     }
 }
 

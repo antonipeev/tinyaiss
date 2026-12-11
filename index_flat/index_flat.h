@@ -25,8 +25,9 @@ struct IndexFlat {
 
     // add vectors to the index
     // data: row-major float array, n vectors of dimension dim
-    // ids_in: optional external ids (nullptr for sequential assignment)
-    void add(const float* data, const int64_t* ids_in, uint64_t n);
+    // ids_in: optional external ids (nullptr for sequential assignment: id = position)
+    // returns false (index unchanged) on capacity overflow or allocation failure
+    bool add(const float* data, const int64_t* ids_in, uint64_t n);
 
     // search for k nearest neighbors
     // queries: row-major float array, nq vectors of dimension dim

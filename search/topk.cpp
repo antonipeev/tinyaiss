@@ -53,6 +53,9 @@ void TopKHeap::heapify() {
 }
 
 void TopKHeap::push_if_smaller(float dist, int64_t id) {
+    if (capacity == 0) {
+        return;  // k == 0: nothing to keep (slot 0 does not exist)
+    }
     if (size < capacity) {
         // heap not full: insert unconditionally
         distances[size] = dist;
@@ -71,6 +74,12 @@ void TopKHeap::push_if_smaller(float dist, int64_t id) {
 }
 
 void TopKHeap::dump_sorted(float* out_distances, int64_t* out_ids) {
+    // the heap is only built once it first fills up, so a partially filled
+    // buffer is still in insertion order: build the heap before popping
+    if (size < capacity) {
+        heapify();
+    }
+
     // extract elements in descending order (repeatedly pop root)
     // then reverse to get ascending order
     uint32_t original_size = size;

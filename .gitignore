@@ -75,3 +75,5 @@ ipch/
 *.sap
 /testsPrivate
 tests/performance-test.cpp
+AUDIT_FINDINGS.md
+BUSINESS_REQUIREMENTS.md

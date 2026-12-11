@@ -22,18 +22,13 @@ static DistanceKernel select_kernel(MetricType metric) {
     }
 }
 
-// normalize vector to unit length (for cosine similarity)
-static void normalize_vector(float* vec, uint32_t dim) {
-    float norm = 0.0f;
-    for (uint32_t i = 0; i < dim; i++) {
-        norm += vec[i] * vec[i];
+// copy n rows of dim floats and normalize each one (cosine preprocessing)
+static std::vector<float> normalized_copy(const float* data, uint64_t n, uint32_t dim) {
+    std::vector<float> out(data, data + n * dim);
+    for (uint64_t i = 0; i < n; i++) {
+        normalize_vector(out.data() + i * dim, dim);
     }
-    norm = std::sqrt(norm);
-    if (norm > 1e-10f) {
-        for (uint32_t i = 0; i < dim; i++) {
-            vec[i] /= norm;
-        }
-    }
+    return out;
 }
 
 IndexIVF::IndexIVF(uint32_t dim_, uint32_t nlist_, MetricType metric_)
@@ -41,18 +36,35 @@ IndexIVF::IndexIVF(uint32_t dim_, uint32_t nlist_, MetricType metric_)
       metric(metric_), is_trained(false), kernel(select_kernel(metric_)) {
 }
 
-void IndexIVF::train(const float* data, uint64_t n) {
+void IndexIVF::centroid_distances(const float* vec, float* out) const {
+    kernel.batch(vec, centroids.data, nlist, dim, centroids.col_stride, out);
+
+    // the cosine kernel returns inner product, a similarity (larger = closer):
+    // negate it so the nearest centroid is always the smallest value
+    if (metric == MetricType::COSINE) {
+        for (uint32_t c = 0; c < nlist; c++) {
+            out[c] = -out[c];
+        }
+    }
+}
+
+bool IndexIVF::train(const float* data, uint64_t n) {
+    // retraining would invalidate the list assignment of every stored vector
+    if (ntotal > 0) {
+        return false;
+    }
+    // k-means needs at least one training point per centroid
+    if (nlist == 0 || n < nlist || n > UINT32_MAX) {
+        return false;
+    }
+
     // prepare training data (normalize if cosine)
-    float* train_data = nullptr;
+    std::vector<float> train_data;
     const float* train_ptr = data;
 
     if (metric == MetricType::COSINE) {
-        train_data = new float[n * dim];
-        for (uint64_t i = 0; i < n; i++) {
-            std::memcpy(train_data + i * dim, data + i * dim, dim * sizeof(float));
-            normalize_vector(train_data + i * dim, dim);
-        }
-        train_ptr = train_data;
+        train_data = normalized_copy(data, n, dim);
+        train_ptr = train_data.data();
     }
 
     // run k-means
@@ -62,28 +74,36 @@ void IndexIVF::train(const float* data, uint64_t n) {
     config.tolerance = 1e-4f;
     config.seed = 1234;
 
-    centroids = kmeans_train(train_ptr, n, dim, dim, config, metric);
-    is_trained = true;
+    AlignedMatrix new_centroids = kmeans_train(train_ptr, n, dim, dim, config, metric);
+    if (new_centroids.rows != nlist) {
+        return false;  // allocation failure; keep the previous state
+    }
 
-    delete[] train_data;
+    centroids = std::move(new_centroids);
+    is_trained = true;
+    return true;
 }
 
-void IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
+bool IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
     if (!is_trained) {
-        return; // cannot add without training
+        return false; // cannot add without training
+    }
+    if (n == 0) {
+        return true;
+    }
+
+    // validate that we won't overflow uint32_t (before doing any work)
+    if (n > UINT32_MAX || ntotal > UINT32_MAX - n) {
+        return false;
     }
 
     // prepare data (normalize if cosine)
-    float* add_data = nullptr;
+    std::vector<float> add_data;
     const float* add_ptr = data;
 
     if (metric == MetricType::COSINE) {
-        add_data = new float[n * dim];
-        for (uint64_t i = 0; i < n; i++) {
-            std::memcpy(add_data + i * dim, data + i * dim, dim * sizeof(float));
-            normalize_vector(add_data + i * dim, dim);
-        }
-        add_ptr = add_data;
+        add_data = normalized_copy(data, n, dim);
+        add_ptr = add_data.data();
     }
 
     // phase 1: assign each vector to nearest centroid (batch distance)
@@ -93,8 +113,7 @@ void IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
         const float* vec = add_ptr + i * dim;
 
         // batch-compute distance from this vector to all centroids at once
-        kernel.batch(vec, centroids.data, nlist, dim, centroids.col_stride,
-                     centroid_dists.data());
+        centroid_distances(vec, centroid_dists.data());
 
         uint32_t best_list = 0;
         float best_dist = centroid_dists[0];
@@ -114,16 +133,12 @@ void IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
     }
 
     // phase 3: build packed inverted lists
-    // validate that we won't overflow uint32_t
-    if (n > UINT32_MAX || ntotal > UINT32_MAX - n) {
-        delete[] add_data;
-        return;
-    }
-
     uint32_t total_vecs = ntotal + static_cast<uint32_t>(n);
 
     InvertedLists new_lists;
-    new_lists.allocate(nlist, dim, total_vecs);
+    if (!new_lists.allocate(nlist, dim, total_vecs)) {
+        return false;  // index unchanged
+    }
 
     // compute offsets
     uint32_t offset = 0;
@@ -148,8 +163,8 @@ void IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
             int64_t* new_ids = new_lists.list_ids(c);
 
             std::memcpy(new_vecs, old_vecs,
-                       old_size * lists.dim_stride * sizeof(float));
-            std::memcpy(new_ids, old_ids, old_size * sizeof(int64_t));
+                       static_cast<size_t>(old_size) * lists.dim_stride * sizeof(float));
+            std::memcpy(new_ids, old_ids, static_cast<size_t>(old_size) * sizeof(int64_t));
         }
 
         write_positions[c] = old_size;
@@ -161,7 +176,7 @@ void IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
         uint32_t pos = write_positions[list_id];
 
         float* dest_vec = new_lists.list_vectors(list_id) +
-                         pos * new_lists.dim_stride;
+                         static_cast<size_t>(pos) * new_lists.dim_stride;
         const float* src_vec = add_ptr + i * dim;
 
         std::memcpy(dest_vec, src_vec, dim * sizeof(float));
@@ -174,8 +189,7 @@ void IndexIVF::add(const float* data, const int64_t* ids_in, uint64_t n) {
 
     lists = std::move(new_lists);
     ntotal = total_vecs;
-
-    delete[] add_data;
+    return true;
 }
 
 void IndexIVF::search(const float* queries, uint64_t nq, uint32_t k,
@@ -190,16 +204,12 @@ void IndexIVF::search(const float* queries, uint64_t nq, uint32_t k,
     }
 
     // prepare queries (normalize if cosine)
-    float* query_data = nullptr;
+    std::vector<float> query_data;
     const float* query_ptr = queries;
 
     if (metric == MetricType::COSINE) {
-        query_data = new float[nq * dim];
-        for (uint64_t i = 0; i < nq; i++) {
-            std::memcpy(query_data + i * dim, queries + i * dim, dim * sizeof(float));
-            normalize_vector(query_data + i * dim, dim);
-        }
-        query_ptr = query_data;
+        query_data = normalized_copy(queries, nq, dim);
+        query_ptr = query_data.data();
     }
 
     TopKHeap heap(k);
@@ -209,8 +219,7 @@ void IndexIVF::search(const float* queries, uint64_t nq, uint32_t k,
 
         // step 1: batch-compute distances to all centroids
         std::vector<float> centroid_dists(nlist);
-        kernel.batch(query, centroids.data, nlist, dim, centroids.col_stride,
-                     centroid_dists.data());
+        centroid_distances(query, centroid_dists.data());
 
         // step 2: select nprobe nearest centroids
         std::vector<uint32_t> probe_indices(nlist);
@@ -238,7 +247,9 @@ void IndexIVF::search(const float* queries, uint64_t nq, uint32_t k,
             const int64_t* list_ids_ptr = lists.list_ids(list_id);
 
             for (uint32_t j = 0; j < list_size; j++) {
-                float d = kernel.single(query, list_vecs + j * lists.dim_stride, dim);
+                float d = kernel.single(query,
+                                        list_vecs + static_cast<size_t>(j) * lists.dim_stride,
+                                        dim);
 
                 // for cosine, negate (we want max, heap is min)
                 if (metric == MetricType::COSINE) {
@@ -252,12 +263,11 @@ void IndexIVF::search(const float* queries, uint64_t nq, uint32_t k,
         // step 4: extract results
         heap.dump_sorted(out_distances + i * k, out_ids + i * k);
     }
-
-    delete[] query_data;
 }
 
 void IndexIVF::set_nprobe(uint32_t nprobe_) {
-    nprobe = nprobe_;
+    // probing 0 lists finds nothing, and more than nlist is the same as nlist
+    nprobe = std::max(1u, std::min(nprobe_, nlist));
 }
 
 } // namespace tinyaiss

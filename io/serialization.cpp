@@ -2,6 +2,8 @@
 #include <fstream>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <vector>
 
 namespace tinyaiss {
 
@@ -16,27 +18,34 @@ struct FileHeader {
     uint64_t ntotal;          // 0x18: total vectors
     uint32_t nlist;           // 0x20: number of lists (ivf only)
     uint32_t nprobe;          // 0x24: number of probes (ivf only)
-    uint8_t reserved[24];     // 0x28: reserved for future use
+    uint32_t flags;           // 0x28: FLAG_* bits (zero in files written by 0.1.0)
+    uint8_t reserved[20];     // 0x2c: reserved for future use
 };
 
 static_assert(sizeof(FileHeader) == 64, "FileHeader must be 64 bytes");
 
-// safety limits for deserialization to reject crafted/corrupted files
-static constexpr uint32_t MAX_DIMENSION       = 65536;   // 64K dimensions
-static constexpr uint64_t MAX_TOTAL_VECTORS   = 100000000; // 100M vectors
-static constexpr uint32_t MAX_NLIST           = 1000000;  // 1M clusters
-static constexpr uint32_t MAX_NPROBE          = 65536;
+// header flags. version 0.1.0 zero-initialized the reserved bytes, so its files
+// read as flags == 0 and keep loading through the legacy paths below.
+//
+// FLAT: the id section is exactly ntotal ids. without this flag the legacy
+// layout applies: a single -1 sentinel means sequential ids, anything else is
+// the first of ntotal ids (so a custom first id of -1 was not representable).
+static constexpr uint32_t FLAG_EXPLICIT_IDS = 1u << 0;
+// IVF: cosine vectors were assigned to their most similar list. 0.1.0 assigned
+// them to the least similar list; such files are re-assigned on load.
+static constexpr uint32_t FLAG_COSINE_LISTS_BY_SIMILARITY = 1u << 1;
+static constexpr uint32_t KNOWN_FLAGS = FLAG_EXPLICIT_IDS | FLAG_COSINE_LISTS_BY_SIMILARITY;
 
 // validate header fields are within sane bounds
 static bool validate_header_bounds(const FileHeader& header) {
     if (header.dim == 0 || header.dim > MAX_DIMENSION) return false;
-    if (header.ntotal > MAX_TOTAL_VECTORS) return false;
-    if (header.dim_stride == 0 || header.dim_stride > MAX_DIMENSION + 16) return false;
+    if (header.dim_stride != padded_dimension(header.dim)) return false;
     if (header.metric_type > 1) return false;
+    if ((header.flags & ~KNOWN_FLAGS) != 0) return false;
 
     if (header.index_type == static_cast<uint32_t>(IndexType::IVF)) {
         if (header.nlist == 0 || header.nlist > MAX_NLIST) return false;
-        if (header.nprobe == 0 || header.nprobe > MAX_NPROBE) return false;
+        if (header.nprobe == 0) return false;  // larger than nlist is clamped on load
     }
 
     // verify ntotal fits in uint32_t (internal storage type)
@@ -46,7 +55,7 @@ static bool validate_header_bounds(const FileHeader& header) {
 }
 
 // validate file has enough remaining bytes for a read of expected_bytes
-static bool validate_file_remaining(std::ifstream& file, size_t expected_bytes) {
+static bool validate_file_remaining(std::ifstream& file, uint64_t expected_bytes) {
     auto current_pos = file.tellg();
     if (current_pos == -1) return false;
 
@@ -57,14 +66,38 @@ static bool validate_file_remaining(std::ifstream& file, size_t expected_bytes) 
     file.seekg(current_pos);
     if (!file.good()) return false;
 
-    return static_cast<size_t>(end_pos - current_pos) >= expected_bytes;
+    return static_cast<uint64_t>(end_pos - current_pos) >= expected_bytes;
 }
 
-void save_index_flat(const IndexFlat& index, const char* path) {
+static bool read_bytes(std::ifstream& file, void* dst, uint64_t bytes) {
+    if (bytes == 0) return true;
+    file.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(bytes));
+    return file.good();
+}
+
+// read and check the common part of the header
+static bool read_header(std::ifstream& file, IndexType expected_type, FileHeader& header) {
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (!file.good()) return false;
+
+    if (header.magic != MAGIC_NUMBER || header.version != FORMAT_VERSION ||
+        header.index_type != static_cast<uint32_t>(expected_type)) {
+        return false;
+    }
+
+    // SEC-1: validate header fields are within sane bounds
+    return validate_header_bounds(header);
+}
+
+bool save_index_flat(const IndexFlat& index, const char* path) {
+    if (!path) return false;
+
     std::ofstream file(path, std::ios::binary);
     if (!file) {
-        return; // todo: error handling
+        return false;
     }
+
+    const bool explicit_ids = index.ids != nullptr && index.ntotal > 0;
 
     // write header
     FileHeader header{};
@@ -73,21 +106,24 @@ void save_index_flat(const IndexFlat& index, const char* path) {
     header.index_type = static_cast<uint32_t>(IndexType::FLAT);
     header.metric_type = static_cast<uint32_t>(index.metric);
     header.dim = index.dim;
-    header.dim_stride = index.vectors.col_stride;
+    header.dim_stride = padded_dimension(index.dim);
     header.ntotal = index.ntotal;
     header.nlist = 0;
     header.nprobe = 0;
+    header.flags = explicit_ids ? FLAG_EXPLICIT_IDS : 0;
 
     file.write(reinterpret_cast<const char*>(&header), sizeof(header));
 
     // write vectors
     size_t vector_bytes = index.vectors.bytes();
-    file.write(reinterpret_cast<const char*>(index.vectors.data), vector_bytes);
+    if (vector_bytes > 0) {
+        file.write(reinterpret_cast<const char*>(index.vectors.data), vector_bytes);
+    }
 
     // write ids
-    if (index.ids) {
+    if (explicit_ids) {
         file.write(reinterpret_cast<const char*>(index.ids),
-                  index.ntotal * sizeof(int64_t));
+                  static_cast<std::streamsize>(index.ntotal) * sizeof(int64_t));
     } else {
         // write sentinel value to indicate sequential ids
         int64_t sentinel = -1;
@@ -95,105 +131,87 @@ void save_index_flat(const IndexFlat& index, const char* path) {
     }
 
     file.close();
+    return !file.fail();
 }
 
 IndexFlat* load_index_flat(const char* path) {
+    if (!path) return nullptr;
+
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         return nullptr;
     }
 
-    // read header
     FileHeader header;
-    file.read(reinterpret_cast<char*>(&header), sizeof(header));
-    if (!file.good()) return nullptr;
-
-    if (header.magic != MAGIC_NUMBER || header.version != FORMAT_VERSION ||
-        header.index_type != static_cast<uint32_t>(IndexType::FLAT)) {
+    if (!read_header(file, IndexType::FLAT, header)) {
         return nullptr;
     }
 
-    // SEC-1: validate header fields are within sane bounds
-    if (!validate_header_bounds(header)) {
+    const bool explicit_ids = (header.flags & FLAG_EXPLICIT_IDS) != 0;
+    if (explicit_ids && header.ntotal == 0) {
+        return nullptr;
+    }
+
+    // SEC-3: check the file holds every section before allocating anything,
+    // so a crafted header cannot trigger a huge allocation
+    const uint64_t vector_bytes = header.ntotal * header.dim_stride * sizeof(float);
+    const uint64_t id_bytes = explicit_ids ? header.ntotal * sizeof(int64_t)
+                                           : sizeof(int64_t);
+    if (vector_bytes > std::numeric_limits<size_t>::max() ||
+        !validate_file_remaining(file, vector_bytes + id_bytes)) {
         return nullptr;
     }
 
     MetricType metric = static_cast<MetricType>(header.metric_type);
-    IndexFlat* index = new IndexFlat(header.dim, metric);
+    std::unique_ptr<IndexFlat> index(new IndexFlat(header.dim, metric));
 
     // read vectors (allocate returns false on overflow or OOM)
-    if (!index->vectors.allocate(static_cast<uint32_t>(header.ntotal), header.dim)) {
-        delete index;
-        return nullptr;
-    }
-
-    // verify dim_stride matches to prevent silent data corruption
-    if (index->vectors.col_stride != header.dim_stride) {
-        delete index;
-        file.close();
-        return nullptr;
-    }
-
-    // SEC-3: verify file has enough data before reading
-    size_t vector_bytes = index->vectors.bytes();
-    if (!validate_file_remaining(file, vector_bytes)) {
-        delete index;
-        return nullptr;
-    }
-
-    file.read(reinterpret_cast<char*>(index->vectors.data), vector_bytes);
-    if (!file.good()) {
-        delete index;
+    if (!index->vectors.allocate(static_cast<uint32_t>(header.ntotal), header.dim) ||
+        !read_bytes(file, index->vectors.data, vector_bytes)) {
         return nullptr;
     }
     index->ntotal = static_cast<uint32_t>(header.ntotal);
 
     // read ids
-    if (!validate_file_remaining(file, sizeof(int64_t))) {
-        delete index;
-        return nullptr;
-    }
-
-    int64_t first_id;
-    file.read(reinterpret_cast<char*>(&first_id), sizeof(int64_t));
-    if (!file.good()) {
-        delete index;
-        return nullptr;
-    }
-
-    if (first_id == -1) {
-        // sequential ids
-        index->ids = nullptr;
-    } else {
-        // external ids
-        if (index->ntotal == 0) {
-            delete index;
+    if (explicit_ids) {
+        index->ids = new int64_t[index->ntotal];
+        if (!read_bytes(file, index->ids, id_bytes)) {
             return nullptr;
         }
-        size_t remaining_id_bytes = static_cast<size_t>(index->ntotal - 1) * sizeof(int64_t);
+        return index.release();
+    }
+
+    // legacy layout: a -1 sentinel, or the first of ntotal ids
+    int64_t first_id;
+    if (!read_bytes(file, &first_id, sizeof(int64_t))) {
+        return nullptr;
+    }
+
+    if (first_id != -1) {
+        if (index->ntotal == 0) {
+            return nullptr;
+        }
+        uint64_t remaining_id_bytes = static_cast<uint64_t>(index->ntotal - 1) * sizeof(int64_t);
         if (!validate_file_remaining(file, remaining_id_bytes)) {
-            delete index;
             return nullptr;
         }
         index->ids = new int64_t[index->ntotal];
         index->ids[0] = first_id;
-        if (index->ntotal > 1) {
-            file.read(reinterpret_cast<char*>(index->ids + 1), remaining_id_bytes);
-            if (!file.good()) {
-                delete index;
-                return nullptr;
-            }
+        if (!read_bytes(file, index->ids + 1, remaining_id_bytes)) {
+            return nullptr;
         }
     }
 
-    file.close();
-    return index;
+    return index.release();
 }
 
-void save_index_ivf(const IndexIVF& index, const char* path) {
+bool save_index_ivf(const IndexIVF& index, const char* path) {
+    // an untrained index has no centroids, so there is nothing loadable to write
+    if (!path || !index.is_trained) return false;
+
     std::ofstream file(path, std::ios::binary);
     if (!file) {
-        return;
+        return false;
     }
 
     // write header
@@ -207,6 +225,7 @@ void save_index_ivf(const IndexIVF& index, const char* path) {
     header.ntotal = index.ntotal;
     header.nlist = index.nlist;
     header.nprobe = index.nprobe;
+    header.flags = FLAG_COSINE_LISTS_BY_SIMILARITY;
 
     file.write(reinterpret_cast<const char*>(&header), sizeof(header));
 
@@ -214,11 +233,20 @@ void save_index_ivf(const IndexIVF& index, const char* path) {
     file.write(reinterpret_cast<const char*>(index.centroids.data),
               index.centroids.bytes());
 
-    // write list metadata
-    file.write(reinterpret_cast<const char*>(index.lists.list_offsets),
-              (index.nlist + 1) * sizeof(uint32_t));
-    file.write(reinterpret_cast<const char*>(index.lists.list_sizes),
-              index.nlist * sizeof(uint32_t));
+    // write list metadata. the list arrays are only allocated by the first
+    // add(); before that every list is empty, so write zeros.
+    if (index.lists.list_offsets && index.lists.list_sizes) {
+        file.write(reinterpret_cast<const char*>(index.lists.list_offsets),
+                  (static_cast<std::streamsize>(index.nlist) + 1) * sizeof(uint32_t));
+        file.write(reinterpret_cast<const char*>(index.lists.list_sizes),
+                  static_cast<std::streamsize>(index.nlist) * sizeof(uint32_t));
+    } else {
+        std::vector<uint32_t> zeros(static_cast<size_t>(index.nlist) + 1, 0);
+        file.write(reinterpret_cast<const char*>(zeros.data()),
+                  static_cast<std::streamsize>(zeros.size()) * sizeof(uint32_t));
+        file.write(reinterpret_cast<const char*>(zeros.data()),
+                  static_cast<std::streamsize>(index.nlist) * sizeof(uint32_t));
+    }
 
     // write vectors
     if (index.ntotal > 0) {
@@ -229,125 +257,94 @@ void save_index_ivf(const IndexIVF& index, const char* path) {
 
         // write ids
         file.write(reinterpret_cast<const char*>(index.lists.ids),
-                  index.ntotal * sizeof(int64_t));
+                  static_cast<std::streamsize>(index.ntotal) * sizeof(int64_t));
     }
 
     file.close();
+    return !file.fail();
+}
+
+// list i must start where list i-1 ends, and the lists must cover exactly
+// ntotal vectors: search() and add() index the packed storage with these values
+static bool validate_list_metadata(const InvertedLists& lists, uint32_t nlist, uint64_t ntotal) {
+    if (lists.list_offsets[0] != 0) return false;
+    for (uint32_t c = 0; c < nlist; c++) {
+        uint64_t end = static_cast<uint64_t>(lists.list_offsets[c]) + lists.list_sizes[c];
+        if (end > ntotal || lists.list_offsets[c + 1] != end) return false;
+    }
+    return lists.list_offsets[nlist] == ntotal;
 }
 
 IndexIVF* load_index_ivf(const char* path) {
+    if (!path) return nullptr;
+
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         return nullptr;
     }
 
-    // read header
     FileHeader header;
-    file.read(reinterpret_cast<char*>(&header), sizeof(header));
-    if (!file.good()) return nullptr;
-
-    if (header.magic != MAGIC_NUMBER || header.version != FORMAT_VERSION ||
-        header.index_type != static_cast<uint32_t>(IndexType::IVF)) {
+    if (!read_header(file, IndexType::IVF, header)) {
         return nullptr;
     }
 
-    // SEC-1: validate header fields are within sane bounds
-    if (!validate_header_bounds(header)) {
+    // SEC-3: check the file holds every section before allocating anything
+    const uint64_t centroid_bytes = static_cast<uint64_t>(header.nlist) * header.dim_stride * sizeof(float);
+    const uint64_t offsets_bytes = (static_cast<uint64_t>(header.nlist) + 1) * sizeof(uint32_t);
+    const uint64_t sizes_bytes = static_cast<uint64_t>(header.nlist) * sizeof(uint32_t);
+    const uint64_t vector_bytes = header.ntotal * header.dim_stride * sizeof(float);
+    const uint64_t id_bytes = header.ntotal * sizeof(int64_t);
+    if (vector_bytes > std::numeric_limits<size_t>::max() ||
+        !validate_file_remaining(file, centroid_bytes + offsets_bytes + sizes_bytes +
+                                       vector_bytes + id_bytes)) {
         return nullptr;
     }
 
     MetricType metric = static_cast<MetricType>(header.metric_type);
-    IndexIVF* index = new IndexIVF(header.dim, header.nlist, metric);
+    std::unique_ptr<IndexIVF> index(new IndexIVF(header.dim, header.nlist, metric));
 
     // read centroids (allocate returns false on overflow or OOM)
-    if (!index->centroids.allocate(header.nlist, header.dim)) {
-        delete index;
+    if (!index->centroids.allocate(header.nlist, header.dim) ||
+        !read_bytes(file, index->centroids.data, centroid_bytes)) {
         return nullptr;
     }
 
-    // verify dim_stride matches for centroids
-    if (index->centroids.col_stride != header.dim_stride) {
-        delete index;
-        file.close();
+    // read list metadata, vectors and ids
+    if (!index->lists.allocate(header.nlist, header.dim, static_cast<uint32_t>(header.ntotal)) ||
+        !read_bytes(file, index->lists.list_offsets, offsets_bytes) ||
+        !read_bytes(file, index->lists.list_sizes, sizes_bytes) ||
+        !validate_list_metadata(index->lists, header.nlist, header.ntotal) ||
+        !read_bytes(file, index->lists.vectors, vector_bytes) ||
+        !read_bytes(file, index->lists.ids, id_bytes)) {
         return nullptr;
     }
 
-    size_t centroid_bytes = index->centroids.bytes();
-    if (!validate_file_remaining(file, centroid_bytes)) {
-        delete index;
-        return nullptr;
-    }
-    file.read(reinterpret_cast<char*>(index->centroids.data), centroid_bytes);
-    if (!file.good()) {
-        delete index;
-        return nullptr;
-    }
     index->is_trained = true;
-    index->nprobe = header.nprobe;
     index->ntotal = static_cast<uint32_t>(header.ntotal);
+    index->set_nprobe(header.nprobe);
 
-    // read list metadata (allocate returns false on overflow or OOM)
-    if (!index->lists.allocate(header.nlist, header.dim, static_cast<uint32_t>(header.ntotal))) {
-        delete index;
-        return nullptr;
-    }
-
-    // verify dim_stride matches for inverted lists
-    if (index->lists.dim_stride != header.dim_stride) {
-        delete index;
-        file.close();
-        return nullptr;
-    }
-
-    size_t offsets_bytes = static_cast<size_t>(header.nlist + 1) * sizeof(uint32_t);
-    size_t sizes_bytes = static_cast<size_t>(header.nlist) * sizeof(uint32_t);
-    if (!validate_file_remaining(file, offsets_bytes + sizes_bytes)) {
-        delete index;
-        return nullptr;
-    }
-
-    file.read(reinterpret_cast<char*>(index->lists.list_offsets), offsets_bytes);
-    if (!file.good()) {
-        delete index;
-        return nullptr;
-    }
-    file.read(reinterpret_cast<char*>(index->lists.list_sizes), sizes_bytes);
-    if (!file.good()) {
-        delete index;
-        return nullptr;
-    }
-
-    // read vectors and ids
-    if (header.ntotal > 0) {
-        // overflow-safe computation for vector_bytes
-        size_t dim_stride = index->lists.dim_stride;
-        if (header.ntotal > std::numeric_limits<size_t>::max() / dim_stride ||
-            header.ntotal * dim_stride > std::numeric_limits<size_t>::max() / sizeof(float)) {
-            delete index;
-            return nullptr;
+    // files from 0.1.0 put each cosine vector in its least similar list, which
+    // the corrected search would never probe: re-assign every vector
+    if (metric == MetricType::COSINE && index->ntotal > 0 &&
+        (header.flags & FLAG_COSINE_LISTS_BY_SIMILARITY) == 0) {
+        const uint32_t n = index->ntotal;
+        const uint32_t dim = index->dim;
+        std::vector<float> rows(static_cast<size_t>(n) * dim);
+        for (uint32_t i = 0; i < n; i++) {
+            std::memcpy(rows.data() + static_cast<size_t>(i) * dim,
+                        index->lists.vectors + static_cast<size_t>(i) * index->lists.dim_stride,
+                        dim * sizeof(float));
         }
-        size_t vector_bytes = static_cast<size_t>(header.ntotal) * dim_stride * sizeof(float);
-        size_t id_bytes = static_cast<size_t>(header.ntotal) * sizeof(int64_t);
+        std::vector<int64_t> ids(index->lists.ids, index->lists.ids + n);
 
-        if (!validate_file_remaining(file, vector_bytes + id_bytes)) {
-            delete index;
-            return nullptr;
-        }
-
-        file.read(reinterpret_cast<char*>(index->lists.vectors), vector_bytes);
-        if (!file.good()) {
-            delete index;
-            return nullptr;
-        }
-        file.read(reinterpret_cast<char*>(index->lists.ids), id_bytes);
-        if (!file.good()) {
-            delete index;
+        index->lists.free();
+        index->ntotal = 0;
+        if (!index->add(rows.data(), ids.data(), n)) {
             return nullptr;
         }
     }
 
-    file.close();
-    return index;
+    return index.release();
 }
 
 } // namespace tinyaiss

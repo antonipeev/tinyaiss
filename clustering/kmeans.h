@@ -18,7 +18,10 @@ struct KMeansConfig {
 
 // train k-means clustering on data
 // data: row-major float array, n vectors of dimension dim (with dim_stride)
-// returns centroids as alignedmatrix (k rows, dim columns)
+// metric COSINE: data must already be unit-length; runs spherical k-means
+// (centroids renormalized to unit length after every update)
+// returns centroids as alignedmatrix (k rows, dim columns), or an empty
+// matrix (rows == 0) if n == 0, k == 0, n > UINT32_MAX or allocation fails
 AlignedMatrix kmeans_train(const float* data, uint64_t n, uint32_t dim,
                            uint32_t dim_stride, const KMeansConfig& config,
                            MetricType metric);

@@ -1,6 +1,7 @@
 // tinyAISS.cpp : This file contains the 'main' function. Program execution begins and ends there.
 //
 
+#include <algorithm>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -47,7 +48,7 @@ int main() {
         SearchResult result = search(index, queries.data(), nq, k);
 
         std::cout << "Results for first 3 queries:" << std::endl;
-        for (uint64_t i = 0; i < std::min(3ULL, nq); i++) {
+        for (uint64_t i = 0; i < std::min<uint64_t>(3, nq); i++) {
             std::cout << "Query " << i << ": ";
             for (uint32_t j = 0; j < k; j++) {
                 std::cout << "[id=" << result.ids[i * k + j]
@@ -92,7 +93,7 @@ int main() {
         SearchResult result = search(index, queries.data(), nq, k);
 
         std::cout << "Results for first 3 queries:" << std::endl;
-        for (uint64_t i = 0; i < std::min(3ULL, nq); i++) {
+        for (uint64_t i = 0; i < std::min<uint64_t>(3, nq); i++) {
             std::cout << "Query " << i << ": ";
             for (uint32_t j = 0; j < k; j++) {
                 std::cout << "[id=" << result.ids[i * k + j]

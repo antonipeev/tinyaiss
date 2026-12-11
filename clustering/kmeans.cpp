@@ -9,11 +9,12 @@
 
 namespace tinyaiss {
 
-// k-means++ initialization — uses batch distance for speed
+// k-means++ initialization — uses batch distance for speed.
+// batch_fn must return a true distance (>= 0, smaller = closer): the
+// sampling weights below are those distances.
 static void kmeans_init(AlignedMatrix& centroids, const float* data, uint64_t n,
                        uint32_t dim, uint32_t dim_stride, uint32_t k,
-                       uint64_t seed, MetricType metric,
-                       DistanceBatchFunc batch_fn) {
+                       uint64_t seed, DistanceBatchFunc batch_fn) {
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<uint64_t> uniform(0, n - 1);
 
@@ -44,17 +45,24 @@ static void kmeans_init(AlignedMatrix& centroids, const float* data, uint64_t n,
             total += min_dists[i];
         }
 
-        std::uniform_real_distribution<double> uniform_real(0.0, total);
-        double threshold = uniform_real(rng);
-        double cumulative = 0.0;
-
-        for (uint64_t i = 0; i < n; i++) {
-            cumulative += min_dists[i];
-            if (cumulative >= threshold) {
-                std::memcpy(centroids.row(c), data + i * dim_stride, dim * sizeof(float));
-                break;
+        // every point already coincides with a centroid (e.g. n < k or
+        // duplicate data): fall back to a uniform pick
+        uint64_t chosen = n - 1;
+        if (total > 0.0) {
+            std::uniform_real_distribution<double> uniform_real(0.0, total);
+            double threshold = uniform_real(rng);
+            double cumulative = 0.0;
+            for (uint64_t i = 0; i < n; i++) {
+                cumulative += min_dists[i];
+                if (cumulative >= threshold) {
+                    chosen = i;
+                    break;
+                }
             }
+        } else {
+            chosen = uniform(rng);
         }
+        std::memcpy(centroids.row(c), data + chosen * dim_stride, dim * sizeof(float));
     }
 }
 
@@ -63,25 +71,33 @@ AlignedMatrix kmeans_train(const float* data, uint64_t n, uint32_t dim,
                            MetricType metric) {
     const uint32_t k = config.k;
 
-    // select distance functions based on metric
-    DistanceFunc distance_fn = (metric == MetricType::COSINE) ? distance_ip : distance_l2;
-    DistanceBatchFunc batch_fn = (metric == MetricType::COSINE) ? distance_ip_batch
-                                                                : distance_l2_batch;
+    // k-means++ and the batch kernel take n as uint32_t
+    if (n == 0 || k == 0 || n > UINT32_MAX) {
+        return AlignedMatrix();
+    }
+
+    // always cluster with squared L2. inner product is a similarity (larger =
+    // closer), so it cannot be minimized or used as a k-means++ weight. for
+    // COSINE the data is unit-length and centroids are renormalized below
+    // (spherical k-means): on unit vectors, smallest L2 == largest cosine.
+    const bool spherical = (metric == MetricType::COSINE);
+    DistanceFunc distance_fn = distance_l2;
+    DistanceBatchFunc batch_fn = distance_l2_batch;
 
     // allocate centroids
     AlignedMatrix centroids;
-    centroids.allocate(k, dim);
+    AlignedMatrix new_centroids;
+    if (!centroids.allocate(k, dim) || !new_centroids.allocate(k, dim)) {
+        return AlignedMatrix();
+    }
 
     // initialize with k-means++
-    kmeans_init(centroids, data, n, dim, dim_stride, k, config.seed, metric,
-                batch_fn);
+    kmeans_init(centroids, data, n, dim, dim_stride, k, config.seed, batch_fn);
 
     // allocate working buffers
     std::vector<uint32_t> assignments(n);
     std::vector<uint32_t> counts(k);
     std::vector<float> dists(k);  // reusable per-vector distance buffer
-    AlignedMatrix new_centroids;
-    new_centroids.allocate(k, dim);
 
     // iteration loop
     for (uint32_t iter = 0; iter < config.max_iter; iter++) {
@@ -135,6 +151,10 @@ AlignedMatrix kmeans_train(const float* data, uint64_t n, uint32_t dim,
                 for (uint32_t d = 0; d < dim; d++) {
                     new_cent[d] /= counts[c];
                 }
+            }
+
+            if (spherical) {
+                normalize_vector(new_centroids.row(c), dim);
             }
 
             // compute shift

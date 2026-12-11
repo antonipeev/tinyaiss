@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <new>
 
 namespace tinyaiss {
 
@@ -18,6 +19,10 @@ struct Index {
 
 Index* create_index(IndexType type, uint32_t dim, MetricType metric,
                     IVFConfig ivf_config) {
+    // same bounds as load(), so anything created here can be saved and reloaded
+    if (metric != MetricType::L2 && metric != MetricType::COSINE) return nullptr;
+    if (dim == 0 || dim > MAX_DIMENSION) return nullptr;
+
     void* impl = nullptr;
 
     switch (type) {
@@ -25,9 +30,12 @@ Index* create_index(IndexType type, uint32_t dim, MetricType metric,
             impl = new IndexFlat(dim, metric);
             break;
         case IndexType::IVF:
+            if (ivf_config.nlist == 0 || ivf_config.nlist > MAX_NLIST) return nullptr;
             impl = new IndexIVF(dim, ivf_config.nlist, metric);
             static_cast<IndexIVF*>(impl)->set_nprobe(ivf_config.nprobe);
             break;
+        default:
+            return nullptr;
     }
 
     return new Index(type, impl);
@@ -48,45 +56,57 @@ void destroy_index(Index* index) {
     delete index;
 }
 
-void train(Index* index, const float* data, uint64_t n) {
-    if (!index) return;
+bool train(Index* index, const float* data, uint64_t n) {
+    if (!index) return false;
 
     switch (index->type) {
         case IndexType::FLAT:
             // no training needed for flat index
-            break;
+            return true;
         case IndexType::IVF:
-            static_cast<IndexIVF*>(index->impl)->train(data, n);
-            break;
+            if (!data) return false;
+            return static_cast<IndexIVF*>(index->impl)->train(data, n);
     }
+    return false;
 }
 
-void add(Index* index, const float* data, const int64_t* ids, uint64_t n) {
-    if (!index) return;
+bool add(Index* index, const float* data, const int64_t* ids, uint64_t n) {
+    if (!index) return false;
+    if (!data && n > 0) return false;
 
     switch (index->type) {
         case IndexType::FLAT:
-            static_cast<IndexFlat*>(index->impl)->add(data, ids, n);
-            break;
+            return static_cast<IndexFlat*>(index->impl)->add(data, ids, n);
         case IndexType::IVF:
-            static_cast<IndexIVF*>(index->impl)->add(data, ids, n);
-            break;
+            return static_cast<IndexIVF*>(index->impl)->add(data, ids, n);
     }
+    return false;
 }
 
 SearchResult search(const Index* index, const float* queries,
                     uint64_t nq, uint32_t k) {
-    SearchResult result;
-    result.distances = new float[nq * k];
-    result.ids = new int64_t[nq * k];
+    SearchResult result{nullptr, nullptr};
+
+    // nothing to return, or an nq × k that does not fit in memory
+    if (nq == 0 || k == 0 || nq > std::numeric_limits<size_t>::max() / sizeof(int64_t) / k) {
+        return result;
+    }
+    const size_t total = static_cast<size_t>(nq) * k;
+
+    result.distances = new (std::nothrow) float[total];
+    result.ids = new (std::nothrow) int64_t[total];
+    if (!result.distances || !result.ids) {
+        free_result(result);
+        return SearchResult{nullptr, nullptr};
+    }
 
     // initialize output arrays with sentinel values
-    for (uint64_t i = 0; i < nq * k; i++) {
+    for (size_t i = 0; i < total; i++) {
         result.distances[i] = std::numeric_limits<float>::max();
         result.ids[i] = -1;
     }
 
-    if (!index) {
+    if (!index || !queries) {
         return result;
     }
 
@@ -109,20 +129,21 @@ void free_result(SearchResult result) {
     delete[] result.ids;
 }
 
-void save(const Index* index, const char* path) {
-    if (!index) return;
+bool save(const Index* index, const char* path) {
+    if (!index || !path) return false;
 
     switch (index->type) {
         case IndexType::FLAT:
-            save_index_flat(*static_cast<const IndexFlat*>(index->impl), path);
-            break;
+            return save_index_flat(*static_cast<const IndexFlat*>(index->impl), path);
         case IndexType::IVF:
-            save_index_ivf(*static_cast<const IndexIVF*>(index->impl), path);
-            break;
+            return save_index_ivf(*static_cast<const IndexIVF*>(index->impl), path);
     }
+    return false;
 }
 
 Index* load(const char* path) {
+    if (!path) return nullptr;
+
     // read header to determine index type
     std::ifstream file(path, std::ios::binary);
     if (!file) return nullptr;
