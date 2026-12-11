@@ -16,4 +16,9 @@ enum class IndexType : uint32_t {
     IVF = 1,
 };
 
+// limits shared by create_index() and load(), so that every index the api
+// can create can also be saved and loaded again
+constexpr uint32_t MAX_DIMENSION = 65536;
+constexpr uint32_t MAX_NLIST     = 1000000;
+
 } // namespace tinyaiss

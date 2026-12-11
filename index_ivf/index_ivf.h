@@ -27,14 +27,18 @@ struct IndexIVF {
     IndexIVF(const IndexIVF&) = delete;
     IndexIVF& operator=(const IndexIVF&) = delete;
 
-    // train: compute centroids via k-means
+    // train: compute centroids via k-means (spherical k-means for cosine)
     // data: row-major float array, n vectors of dimension dim
-    void train(const float* data, uint64_t n);
+    // returns false (index unchanged) if nlist == 0, n < nlist, n > UINT32_MAX,
+    // the index already holds vectors, or allocation fails
+    bool train(const float* data, uint64_t n);
 
     // add vectors to the index (requires is_trained == true)
     // data: row-major float array, n vectors of dimension dim
-    // ids_in: optional external ids (nullptr for sequential assignment)
-    void add(const float* data, const int64_t* ids_in, uint64_t n);
+    // ids_in: optional external ids (nullptr for sequential assignment: ntotal + i)
+    // returns false (index unchanged) if untrained, on capacity overflow,
+    // or on allocation failure
+    bool add(const float* data, const int64_t* ids_in, uint64_t n);
 
     // search for k nearest neighbors
     // queries: row-major float array, nq vectors of dimension dim
@@ -43,8 +47,13 @@ struct IndexIVF {
     void search(const float* queries, uint64_t nq, uint32_t k,
                 float* out_distances, int64_t* out_ids) const;
 
-    // set number of lists to probe
+    // set number of lists to probe, clamped to [1, nlist]
     void set_nprobe(uint32_t nprobe_);
+
+private:
+    // distance from vec to every centroid, smaller = closer for every metric
+    // (cosine inner products are negated). out must hold nlist floats.
+    void centroid_distances(const float* vec, float* out) const;
 };
 
 } // namespace tinyaiss

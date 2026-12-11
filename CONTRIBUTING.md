@@ -25,5 +25,10 @@ This is primarily a personal learning project, but bug fixes and improvements ar
 mkdir build && cd build
 cmake ..
 cmake --build .
-./tests/example_usage
+ctest --output-on-failure
+./example_usage
 ```
+
+Tests live in `tests/test_tinyaiss.cpp` (no test framework, to stay dependency-free).
+Test names start with the requirement they cover, e.g. `BR_005_...`; `ctest -R BR-005` runs one group.
+For memory checking, configure with `-DTINYAISS_SANITIZE=ON`.

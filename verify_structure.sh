@@ -1,6 +1,6 @@
 #!/bin/bash
 
-echo "=== tinyFAISS Structure Verification ==="
+echo "=== tinyAISS Structure Verification ==="
 echo ""
 
 ERRORS=0
@@ -27,9 +27,10 @@ REQUIRED_FILES=(
     "index_ivf/index_ivf.cpp"
     "io/serialization.h"
     "io/serialization.cpp"
-    "api/tinyFAISS.h"
-    "api/tinyFAISS.cpp"
+    "api/tinyAISS.h"
+    "api/tinyAISS.cpp"
     "tests/example_usage.cpp"
+    "tests/test_tinyaiss.cpp"
     "CMakeLists.txt"
     "README.md"
 )
@@ -56,6 +57,7 @@ if [ $ERRORS -eq 0 ]; then
     echo "  mkdir build && cd build"
     echo "  cmake .."
     echo "  cmake --build ."
+    echo "  ctest"
     exit 0
 else
     echo ""

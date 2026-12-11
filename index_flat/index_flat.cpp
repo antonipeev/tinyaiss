@@ -4,6 +4,7 @@
 #include <cmath>
 #include <utility>
 #include <limits>
+#include <new>
 
 namespace tinyaiss {
 
@@ -19,20 +20,6 @@ static DistanceKernel select_kernel(MetricType metric) {
     }
 }
 
-// normalize vector to unit length (for cosine similarity)
-static void normalize_vector(float* vec, uint32_t dim) {
-    float norm = 0.0f;
-    for (uint32_t i = 0; i < dim; i++) {
-        norm += vec[i] * vec[i];
-    }
-    norm = std::sqrt(norm);
-    if (norm > 1e-10f) {
-        for (uint32_t i = 0; i < dim; i++) {
-            vec[i] /= norm;
-        }
-    }
-}
-
 IndexFlat::IndexFlat(uint32_t dim_, MetricType metric_)
     : ids(nullptr), dim(dim_), ntotal(0), metric(metric_),
       kernel(select_kernel(metric_)) {
@@ -42,20 +29,34 @@ IndexFlat::~IndexFlat() {
     delete[] ids;
 }
 
-void IndexFlat::add(const float* data, const int64_t* ids_in, uint64_t n) {
+bool IndexFlat::add(const float* data, const int64_t* ids_in, uint64_t n) {
+    if (n == 0) {
+        return true;  // nothing to add
+    }
+
     uint32_t old_ntotal = ntotal;
 
     // validate that we won't overflow uint32_t
     if (n > UINT32_MAX || old_ntotal > UINT32_MAX - n) {
-        // overflow would occur
-        return;
+        return false;
     }
 
     uint32_t new_ntotal = old_ntotal + static_cast<uint32_t>(n);
 
-    // reallocate vectors matrix
+    // allocate everything before touching the index, so a failure leaves it unchanged
     AlignedMatrix new_vectors;
-    new_vectors.allocate(new_ntotal, dim);
+    if (!new_vectors.allocate(new_ntotal, dim)) {
+        return false;
+    }
+
+    // an id array is needed if this call brings custom ids or one already exists
+    int64_t* new_ids = nullptr;
+    if (ids_in || ids) {
+        new_ids = new (std::nothrow) int64_t[new_ntotal];
+        if (!new_ids) {
+            return false;
+        }
+    }
 
     // copy old vectors
     if (old_ntotal > 0) {
@@ -75,29 +76,28 @@ void IndexFlat::add(const float* data, const int64_t* ids_in, uint64_t n) {
         }
     }
 
-    vectors = std::move(new_vectors);
-
-    // handle ids
-    if (ids_in) {
-        int64_t* new_ids = new int64_t[new_ntotal];
-        if (old_ntotal > 0 && ids) {
+    // fill the id array: old rows first, then the new ones
+    if (new_ids) {
+        if (ids) {
             std::memcpy(new_ids, ids, old_ntotal * sizeof(int64_t));
+        } else {
+            // switching from sequential to custom ids: materialize the
+            // sequential ids the old rows already had
+            for (uint32_t i = 0; i < old_ntotal; i++) {
+                new_ids[i] = static_cast<int64_t>(i);
+            }
         }
-        std::memcpy(new_ids + old_ntotal, ids_in, n * sizeof(int64_t));
-        delete[] ids;
-        ids = new_ids;
-    } else if (ids) {
-        // was using external ids, now sequential - reallocate
-        int64_t* new_ids = new int64_t[new_ntotal];
-        std::memcpy(new_ids, ids, old_ntotal * sizeof(int64_t));
         for (uint64_t i = 0; i < n; i++) {
-            new_ids[old_ntotal + i] = static_cast<int64_t>(old_ntotal + i);
+            new_ids[old_ntotal + i] = ids_in ? ids_in[i]
+                                             : static_cast<int64_t>(old_ntotal + i);
         }
         delete[] ids;
         ids = new_ids;
     }
 
+    vectors = std::move(new_vectors);
     ntotal = new_ntotal;
+    return true;
 }
 
 void IndexFlat::search(const float* queries, uint64_t nq, uint32_t k,
